@@ -162,11 +162,7 @@ def test_following_cli_handles_broken_pipe_without_traceback(tmp_path):
         "  def __exit__(self, *a): return False\n"
         "  def get(self, *a, **kw): return R()\n"
         "m.gmgn_session = lambda: S()\n"
-        "try:\n"
-        "  raise SystemExit(m.main(['--file', path, 'list']))\n"
-        "except BrokenPipeError:\n"
-        "  sys.stdout = None\n"
-        "  raise SystemExit(0)\n"
+        "raise SystemExit(m.main(['--file', path, 'list']))\n"
     )
     proc = subprocess.Popen(
         [sys.executable, "-c", script],
@@ -177,7 +173,7 @@ def test_following_cli_handles_broken_pipe_without_traceback(tmp_path):
     stderr = proc.stderr.read()
     code = proc.wait(timeout=10)
     assert "共关注 4000 个账号" in first_line
-    assert code == 0 and "Traceback" not in stderr and "BrokenPipeError" not in stderr
+    assert code == 0 and stderr == ""
 
 
 def test_open_source_repo_hygiene():

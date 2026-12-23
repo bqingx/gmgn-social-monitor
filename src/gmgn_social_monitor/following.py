@@ -7,6 +7,7 @@ alongside a running bus).
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -862,6 +863,17 @@ def main(argv=None):
                         f"恢复完成：新增关注 {len(result['followed'])} 个（跳过 {result['skipped_users']}，失败 {len(result['failed_follows'])}），"
                         f"导入备注 {result['remarks_imported']} 条（跳过 {result['skipped_remarks']}）。"
                     )
+        sys.stdout.flush()
+    except BrokenPipeError:
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+            finally:
+                os.close(devnull)
+        except (OSError, ValueError, AttributeError):
+            pass
+        return 0
     except FollowingError as exc:
         raise SystemExit(f"操作失败：{exc.reason}") from None
     except RequestError as exc:
@@ -870,8 +882,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    try:
-        raise SystemExit(main())
-    except BrokenPipeError:
-        sys.stdout = None
-        raise SystemExit(0)
+    raise SystemExit(main())

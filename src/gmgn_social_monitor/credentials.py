@@ -583,10 +583,10 @@ def read_paste(prompt, *, echo=False):
     raw = termios.tcgetattr(fd)
     raw[3] &= ~(termios.ECHO | termios.ICANON)
     raw[6][termios.VMIN], raw[6][termios.VTIME] = 1, 0
-    print(prompt, end="", file=sys.stderr, flush=True)
     data = bytearray()
     try:
         termios.tcsetattr(fd, termios.TCSANOW, raw)
+        print(prompt, end="", file=sys.stderr, flush=True)
         while not _paste_complete(data):
             chunk = os.read(fd, 65536)
             if not chunk:
