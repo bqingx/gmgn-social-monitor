@@ -42,6 +42,9 @@ UPGRADE_GRANT = "urn:hufu:params:oauth:grant-type:upgrade"
 DEFAULT_CLIENT_ID = "gmgn_web_20261219-2267-1fce171c"
 DEFAULT_APP_VER = "20261219-2267-1fce171c"
 DEFAULT_CREDENTIALS_FILE = "data/gmgn-credentials.json"
+# Pin an explicit TLS profile: the "chrome" alias follows the newest curl_cffi
+# release, whose WebSocket handshake is currently rejected by Cloudflare (403).
+SESSION_IMPERSONATE = "safari17_0"
 FIELDS = ("access_token", "refresh_token", "device_id", "fp_did")
 MANAGED_FIELDS = (*FIELDS, "client_id", "dpop_jwk")
 
@@ -617,7 +620,7 @@ def parse_tglogin_url(text):
 def _default_session():
     from curl_cffi import requests
 
-    return requests.Session(impersonate="chrome", trust_env=False)
+    return requests.Session(impersonate=SESSION_IMPERSONATE, trust_env=False)
 
 
 def read_code(prompt):

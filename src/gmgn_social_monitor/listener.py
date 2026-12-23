@@ -18,7 +18,7 @@ from curl_cffi.requests import WebSocketTimeout
 
 from gmgn_social_monitor.credentials import (
     CredentialFile, DEFAULT_CLIENT_ID, HEADERS, ORIGIN, RequestError,
-    app_version, refresh, response_data,
+    SESSION_IMPERSONATE, app_version, refresh, response_data,
 )
 from gmgn_social_monitor.protocol import CHANNEL, TAIPEI, is_heartbeat, payload, tweet_summaries
 
@@ -54,7 +54,7 @@ def params(credentials, reconnect=False):
 
 
 def gmgn_session():
-    return requests.Session(impersonate="chrome", trust_env=False)
+    return requests.Session(impersonate=SESSION_IMPERSONATE, trust_env=False)
 
 
 def following_users(session, credentials):

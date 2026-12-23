@@ -4,6 +4,7 @@ These tests never mutate any account state (no follow/unfollow/remark writes, no
 trades). They detect upstream auth/API/schema drift early before making protocol changes.
 """
 import time
+from urllib.parse import urlencode
 import warnings
 
 import pytest
@@ -11,7 +12,7 @@ import pytest
 import gmgn_social_monitor.credentials as gc
 from gmgn_social_monitor.events import normalize
 from gmgn_social_monitor.following import get_quota, list_following, list_remarks, search_users
-from gmgn_social_monitor.listener import gmgn_session, params
+from gmgn_social_monitor.listener import WS_URL, gmgn_session, params
 
 pytestmark = pytest.mark.live
 
@@ -61,6 +62,25 @@ def test_live_hufu_dpop_and_telegram_login_endpoints():
                 session,
                 "https://gmgn.ai/tglogin?user_id=00000000-0000-0000-0000-000000000000&code=dummy",
             )
+
+
+def test_live_websocket_handshake_uses_working_impersonation():
+    """The configured TLS profile must pass Cloudflare's WebSocket upgrade in production."""
+    jwk = gc.generate_dpop_jwk()
+    dummy_creds = gc.Credentials(
+        access_token="eyJ.eyJleHAiOjEwMH0.sig",
+        refresh_token="dummy.refresh.token",
+        device_id="00000000-0000-4000-8000-000000000001",
+        fp_did="0" * 32,
+        client_id=gc.DEFAULT_CLIENT_ID,
+        dpop_jwk=jwk,
+    )
+    with gmgn_session() as session:
+        ws = session.ws_connect(
+            f"{WS_URL}?{urlencode(params(dummy_creds))}",
+            headers={"Origin": gc.ORIGIN}, timeout=8, allow_redirects=False,
+        )
+        ws.close(timeout=1)
 
 
 def test_live_messages_normalize_and_schema_drift():
