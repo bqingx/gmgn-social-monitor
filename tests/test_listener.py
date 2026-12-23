@@ -302,3 +302,208 @@ def test_renewal_writes_to_the_injected_store(tmp_path, monkeypatch):
     assert listener.Renewal(store)(original) == rotated
     assert store.load() == rotated
     assert not default_path.exists()
+
+
+def test_renewal_recovers_if_credentials_file_was_removed(tmp_path, monkeypatch):
+    path = tmp_path / "removed.json"
+    store = CredentialFile(path)
+    original = credential_set(100)
+    rotated = replace(original, access_token=jwt(1900))
+    monkeypatch.setattr(listener, "refresh", lambda session, creds: rotated)
+    assert not path.exists()
+    assert listener.Renewal(store)(original) == rotated
+    assert store.load() == rotated
+
+
+def test_permanent_refresh_error_halts_refresh_loop_until_reimported(tmp_path, monkeypatch, capsys):
+    store = CredentialFile(tmp_path / "creds.json")
+    now = int(time.time())
+    original = credential_set(now + 10)
+    fresh = credential_set(now + 3600)
+    store.install(original)
+
+    refresh_calls = []
+    reauth_events = []
+
+    def fail_401(session, creds):
+        refresh_calls.append(creds)
+        raise RequestError("refresh_http_401")
+
+    class Conn:
+        def __init__(self, channels, credentials, reconnect):
+            self.buffer = []
+            self.heartbeats = 1
+
+        def receive(self, max_wait=1):
+            time.sleep(0.05)
+            return None
+
+        def close(self):
+            pass
+
+    class Obs:
+        def publish(self, frame, creds):
+            pass
+
+        def problem(self, reason):
+            pass
+
+        def set_reauth(self, flag, reason):
+            reauth_events.append((flag, reason))
+            if flag:
+                store.stage(fresh)
+
+        def update(self, credentials, connected, heartbeats, stats):
+            pass
+
+    monkeypatch.setattr(listener, "refresh", fail_401)
+    monkeypatch.setattr(listener, "Connection", Conn)
+    assert listener.listen(original, listener.PERSONAL, 1.5, 300, False, observer=Obs(), store=store) == 0
+    # Refresh was attempted only once before halting on permanent 401, then cleared on adopt.
+    assert len(refresh_calls) == 1
+    assert (True, "refresh_http_401") in reauth_events
+    assert (False, None) in reauth_events
+    assert store.load() == fresh
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert any(row["event"] == "reauth_required" for row in lines)
+
+
+def test_publish_exception_is_isolated_and_channel_counts_recorded(monkeypatch, capsys):
+    now = int(time.time())
+    creds = credential_set(now + 3600)
+    frames = [
+        json.dumps({"channel": listener.PERSONAL[0], "data": [{"i": "1", "c": {"t": "a"}}]}),
+        json.dumps({"channel": listener.PERSONAL[0], "data": [{"i": "2", "c": {"t": "b"}}]}),
+    ]
+    delivered = []
+
+    class Conn:
+        def __init__(self, channels, credentials, reconnect):
+            self.buffer = []
+            self.heartbeats = 1
+            self._it = iter(frames)
+
+        def receive(self, max_wait=1):
+            try:
+                return next(self._it)
+            except StopIteration:
+                time.sleep(0.05)
+                return None
+
+        def close(self):
+            pass
+
+    class FlakyObs:
+        def publish(self, frame, credentials):
+            delivered.append(frame)
+            if len(delivered) == 1:
+                raise TimeoutError("event loop busy")
+
+        def problem(self, reason):
+            pass
+
+        def update(self, credentials, connected, heartbeats, stats):
+            pass
+
+    monkeypatch.setattr(listener, "Connection", Conn)
+    assert listener.listen(creds, listener.PERSONAL, 0.5, 300, False, observer=FlakyObs()) == 0
+    assert len(delivered) == 2
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert any(row["event"] == "publish_error" for row in lines)
+    assert lines[-1]["connections"] == 1
+    assert lines[-1][listener.PERSONAL[0]] == 2
+    assert lines[-1]["errors"] == 1
+
+
+def test_force_refresh_event_triggers_early_renewal(tmp_path, monkeypatch):
+    import threading
+
+    store = CredentialFile(tmp_path / "creds.json")
+    now = int(time.time())
+    original = credential_set(now + 1800)
+    rotated = replace(original, access_token=jwt(now + 3600))
+    store.install(original)
+    trigger = threading.Event()
+    trigger.set()
+
+    class Conn:
+        def __init__(self, channels, credentials, reconnect):
+            self.buffer = []
+            self.heartbeats = 1
+
+        def receive(self, max_wait=1):
+            time.sleep(0.05)
+            return None
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(listener, "Connection", Conn)
+    monkeypatch.setattr(listener, "refresh", lambda session, creds: rotated)
+    assert listener.listen(
+        original, listener.PERSONAL, 0.6, 300, False, store=store, force_refresh=trigger,
+    ) == 0
+    assert store.load() == rotated
+
+
+def test_unstable_disconnect_keeps_increasing_backoff(monkeypatch):
+    now = int(time.time())
+    creds = credential_set(now + 3600)
+    connect_times = []
+
+    class FlappingConn:
+        def __init__(self, channels, credentials, reconnect):
+            connect_times.append(time.monotonic())
+            self.buffer = []
+            self.heartbeats = 1
+
+        def receive(self, max_wait=1):
+            raise listener.CurlError("kicked immediately")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(listener, "Connection", FlappingConn)
+    monkeypatch.setattr(listener, "_backoff_delay", lambda s: s)
+    monkeypatch.setattr(listener, "STABLE_CONNECTION_SEC", 60.0)
+    # In ~2.3s: t=0 connect#1 (fail -> wait 1s), t=1 connect#2 (fail -> wait 2s), t=3 > 2.3s.
+    listener.listen(creds, listener.PERSONAL, 2.2, 300, False)
+    assert len(connect_times) == 2
+    assert connect_times[1] - connect_times[0] >= 0.9
+
+
+def test_rotation_timeout_releases_lock_for_adopt(tmp_path, monkeypatch):
+    import threading
+
+    store = CredentialFile(tmp_path / "creds.json")
+    now = int(time.time())
+    original = credential_set(now + 10)
+    imported = credential_set(now + 3600)
+    store.install(original)
+    unblock = threading.Event()
+
+    def hung_refresh(session, creds):
+        unblock.wait(5)
+        return creds
+
+    class Conn:
+        def __init__(self, channels, credentials, reconnect):
+            self.buffer = []
+            self.heartbeats = 1
+
+        def receive(self, max_wait=1):
+            time.sleep(0.05)
+            return None
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(listener, "ROTATION_TIMEOUT", 0.25)
+    monkeypatch.setattr(listener, "refresh", hung_refresh)
+    monkeypatch.setattr(listener, "Connection", Conn)
+    store.stage(imported)
+    try:
+        assert listener.listen(original, listener.PERSONAL, 1.8, 300, False, store=store) == 0
+    finally:
+        unblock.set()
+    assert store.load() == imported and not store.incoming.exists()

@@ -587,3 +587,43 @@ def test_pty_echo_enabled_for_link_and_code_but_disabled_for_json_import():
         secret_json,
     )
     assert "secret-tok" not in out_json
+
+
+def test_dpop_upgrade_persists_new_refresh_token_before_second_exchange(tmp_path):
+    creds = dpop_credentials(100)
+    upgraded_rt = jwt(99000)
+    store = CredentialFile(tmp_path / "creds.json")
+    store.install(creds)
+
+    session = MockSession(post_responses=[
+        Response({"code": -109936, "data": None}, status=400),
+        Response({"code": 0, "data": {"refresh_token": upgraded_rt}}),
+        Response({"code": 500, "message": "temporary failure"}, status=503),
+    ])
+    with pytest.raises(RequestError, match="^refresh_code_500$"):
+        refresh(session, creds, on_upgrade=store.save)
+    # Upgraded refresh_token was already persisted before the second call failed.
+    assert store.load().refresh_token == upgraded_rt
+
+
+def test_env_overrides_and_permanent_refresh_error_classification(monkeypatch):
+    assert credentials_module.session_impersonate() == credentials_module.SESSION_IMPERSONATE
+    assert credentials_module.default_client_id() == credentials_module.DEFAULT_CLIENT_ID
+    monkeypatch.setenv("GMGN_IMPERSONATE", "chrome131")
+    monkeypatch.setenv("GMGN_CLIENT_ID", "gmgn_web_20270101-1-abc")
+    assert credentials_module.session_impersonate() == "chrome131"
+    assert credentials_module.default_client_id() == "gmgn_web_20270101-1-abc"
+
+    assert credentials_module.is_permanent_refresh_error("refresh_http_401")
+    assert credentials_module.is_permanent_refresh_error("refresh_token_expired")
+    assert not credentials_module.is_permanent_refresh_error("refresh_http_502")
+    assert credentials_module.is_upstream_refresh_code("refresh_code_-109999")
+    assert not credentials_module.is_upstream_refresh_code("refresh_code_-109935")
+
+    now = int(time.time())
+    expired_real = replace(credential_set(now - 600), refresh_token=jwt(now - 10))
+    valid_real = replace(credential_set(now + 600), refresh_token=jwt(now + 3600))
+    synthetic = credential_set(100)
+    assert credentials_module.refresh_token_expired(expired_real, now=now) is True
+    assert credentials_module.refresh_token_expired(valid_real, now=now) is False
+    assert credentials_module.refresh_token_expired(synthetic, now=now) is False

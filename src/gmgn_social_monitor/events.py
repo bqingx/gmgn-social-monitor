@@ -1,11 +1,16 @@
 """Normalize upstream records and retain a bounded replay window."""
+import base64
 from collections import OrderedDict
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import math
+import os
+from pathlib import Path
 import re
+import tempfile
 import time
 import zlib
 from urllib.parse import quote
@@ -515,6 +520,108 @@ class EventBuffer:
                 if len(result) == limit:
                     break
         return list(reversed(result))
+
+    def save_snapshot(self, path):
+        target = Path(path)
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        data = {
+            "version": 1,
+            "seq": self.seq,
+            "floor": self.floor,
+            "records": [
+                {
+                    "seq": item.seq,
+                    "event_id": item.event_id,
+                    "handle": item.handle,
+                    "action": item.action,
+                    "channel": item.channel,
+                    "platform": item.platform,
+                    "complete": item.complete,
+                    "compressed": base64.b64encode(item.compressed).decode("ascii"),
+                }
+                for item in self.records.values()
+            ],
+        }
+        fd, temp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, separators=(",", ":"))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp, target)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(temp)
+            raise
+
+    def load_snapshot(self, path):
+        target = Path(path)
+        if not target.exists():
+            return False
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            return False
+        if not isinstance(raw, dict) or raw.get("version") != 1:
+            return False
+        seq = raw.get("seq")
+        floor = raw.get("floor")
+        entries = raw.get("records")
+        if type(seq) is not int or type(floor) is not int or not isinstance(entries, list):
+            return False
+        if seq < 0 or floor < 0 or floor > seq:
+            return False
+        if len(entries) > self.capacity:
+            entries = entries[-self.capacity:]
+            if entries and type(entries[0].get("seq")) is int:
+                floor = entries[0]["seq"] - 1
+        loaded = OrderedDict()
+        loaded_ids = set()
+        expected = floor + 1
+        for entry in entries:
+            if not isinstance(entry, dict):
+                return False
+            item_seq = entry.get("seq")
+            event_id = entry.get("event_id")
+            action = entry.get("action")
+            channel = entry.get("channel")
+            handle = entry.get("handle")
+            platform = entry.get("platform", 0)
+            complete = entry.get("complete", False)
+            comp_b64 = entry.get("compressed")
+            if (
+                type(item_seq) is not int
+                or item_seq != expected
+                or not isinstance(event_id, str)
+                or not event_id
+                or event_id in loaded_ids
+                or not isinstance(action, str)
+                or not isinstance(channel, str)
+                or (handle is not None and not isinstance(handle, str))
+                or type(platform) is not int
+                or not isinstance(complete, bool)
+                or not isinstance(comp_b64, str)
+            ):
+                return False
+            try:
+                compressed = base64.b64decode(comp_b64.encode("ascii"), validate=True)
+                zlib.decompress(compressed)
+            except (ValueError, zlib.error):
+                return False
+            loaded[item_seq] = Record(
+                item_seq, event_id, handle, action, channel, compressed, platform, complete,
+            )
+            loaded_ids.add(event_id)
+            expected += 1
+        if loaded and expected - 1 != seq:
+            return False
+        if not loaded and floor != seq:
+            return False
+        self.seq = seq
+        self.floor = floor
+        self.records = loaded
+        self.ids = loaded_ids
+        return True
 
 
 def parse_translation_scope(value):

@@ -480,3 +480,166 @@ def test_translation_scopes_personal_and_all():
     assert len(tr_all) == 2
     assert tr_all[0]["author_handle"] == "myfollow" and tr_all[0]["source_channel"] == CHANNEL
     assert tr_all[1]["internal_id"] == "unmatched-1" and tr_all[1]["author_handle"] is None
+
+
+def test_event_buffer_snapshot_roundtrip_and_corruption_fallback(tmp_path):
+    snap = tmp_path / "state.json"
+    buf = EventBuffer(capacity=3, baseline=100)
+    for idx in range(4):
+        buf.add(normalize(CHANNEL, sample(i=f"snap-{idx}", c={"t": f"msg-{idx}"}), 100 + idx))
+    assert buf.bounds() == {"oldest_seq": 102, "latest_seq": 104}
+    buf.save_snapshot(snap)
+    assert (snap.stat().st_mode & 0o777) == 0o600
+
+    restored = EventBuffer(capacity=3, baseline=0)
+    assert restored.load_snapshot(snap) is True
+    assert restored.bounds() == {"oldest_seq": 102, "latest_seq": 104}
+    assert [r.seq for r in restored.after(101, Filters())] == [102, 103, 104]
+    # Duplicate detection and contiguous seq continue seamlessly after restore.
+    assert restored.add(normalize(CHANNEL, sample(i="snap-3", c={"t": "msg-3"}), 103)) is None
+    next_rec = restored.add(normalize(CHANNEL, sample(i="snap-4", c={"t": "msg-4"}), 104))
+    assert next_rec.seq == 105
+    assert [r.seq for r in restored.after(102, Filters())] == [103, 104, 105]
+
+    # Corrupted snapshot falls back cleanly without raising.
+    snap.write_text("{not-json")
+    broken = EventBuffer(capacity=3, baseline=50)
+    assert broken.load_snapshot(snap) is False
+    assert broken.seq == 50
+
+
+def test_bus_state_persistence_subscriber_limit_details_cache_and_auth_refresh(tmp_path):
+    from gmgn_social_monitor.following import FollowingError
+
+    snap = tmp_path / "bus-state.json"
+    details_calls = []
+    auth_triggers = []
+
+    def details_op(creds):
+        details_calls.append(creds)
+        return [{"handle": "alice", "name": "Alice"}]
+
+    def failing_quota(creds, chain):
+        raise FollowingError("quota_http_401", 502)
+
+    async def run():
+        bus1 = Bus(
+            EventBuffer(capacity=10, baseline=500),
+            following_ops={"details": details_op, "quota": failing_quota},
+            max_subscribers=1,
+            state_file=str(snap),
+            on_auth_failure=lambda: auth_triggers.append(1),
+        )
+        bus1.credentials = credential_set(int(time.time()) + 300)
+        bus1.status.update(ws_connected=True)
+        bus1.publish(normalize(CHANNEL, sample(i="persist-1"), 1))
+        async with TestClient(TestServer(make_app(bus1))) as client:
+            # Details cache avoids redundant upstream calls until refresh=1.
+            async with client.get("/api/following?details=1") as r1:
+                assert r1.status == 200 and (await r1.json())["count"] == 1
+            async with client.get("/api/following?details=1") as r2:
+                assert r2.status == 200
+            async with client.get("/api/following?details=1&refresh=1") as r3:
+                assert r3.status == 200
+            assert len(details_calls) == 2
+
+            # Upstream 401 from following API triggers early refresh callback.
+            async with client.get("/api/following/quota") as rq:
+                assert rq.status == 502
+            assert len(auth_triggers) == 1
+
+            # Subscriber cap rejects excess concurrent streams with 503.
+            async with client.ws_connect("/ws") as ws1:
+                async with client.get("/events") as rejected:
+                    assert rejected.status == 503
+                    assert (await rejected.json())["error"] == "too_many_subscribers"
+                assert ws1 is not None
+
+            # Health exposes extended observability fields.
+            async with client.get("/api/health") as rh:
+                h = await rh.json()
+                assert h["channel_counts"][CHANNEL] == 1
+                assert h["reauth_required"] is False
+                assert h["refresh_token_expiring_soon"] is True
+                assert h["replay_gaps"] == 0
+                assert h["dropped_events"] == 0
+                assert h["rss_mib"] > 0
+
+        # Snapshot was written on shutdown; a fresh Bus restores it cleanly.
+        assert snap.exists()
+        bus2 = Bus(EventBuffer(capacity=10, baseline=0), state_file=str(snap))
+        async with TestClient(TestServer(make_app(bus2))) as client2:
+            async with client2.get("/api/recent?after_seq=500") as resp:
+                body = await resp.json()
+                assert [e["seq"] for e in body["events"]] == [501]
+
+    asyncio.run(run())
+
+
+def test_session_pool_reuses_rotates_and_discards_unhealthy_sessions():
+    from gmgn_social_monitor.bus import _SessionPool
+    from gmgn_social_monitor.following import FollowingError
+
+    created = []
+    closed = []
+
+    class FakeSession:
+        def __init__(self, idx):
+            self.idx = idx
+
+        def close(self):
+            closed.append(self.idx)
+
+    def factory():
+        sess = FakeSession(len(created) + 1)
+        created.append(sess.idx)
+        return sess
+
+    pool = _SessionPool(factory=factory, max_size=2, max_uses=2, max_age=60.0)
+    # 1st and 2nd calls reuse session #1, then max_uses=2 retires it.
+    assert pool.run(lambda s: s.idx) == 1
+    with pytest.raises(FollowingError):
+        pool.run(lambda s: (_ for _ in ()).throw(FollowingError("invalid_handle", 404)))
+    assert closed == [1]
+
+    # Transport error immediately discards session #2.
+    with pytest.raises(OSError):
+        pool.run(lambda s: (_ for _ in ()).throw(OSError("reset")))
+    assert closed == [1, 2]
+
+    # Session #3 is reused and then cleaned up on pool.close().
+    assert pool.run(lambda s: s.idx) == 3
+    pool.close()
+    assert closed == [1, 2, 3]
+
+
+def test_sd_notify_and_watchdog_lifecycle(tmp_path, monkeypatch):
+    import socket
+
+    sock_path = str(tmp_path / "notify.sock")
+    received = []
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    srv.bind(sock_path)
+    srv.settimeout(0.2)
+    monkeypatch.setenv("NOTIFY_SOCKET", sock_path)
+    monkeypatch.setenv("WATCHDOG_USEC", "200000")  # 0.2s -> clamped to 1.0s interval
+
+    async def run():
+        bus = Bus()
+        app = make_app(bus, enable_sd_notify=True)
+        async with TestClient(TestServer(app)):
+            await asyncio.sleep(0.05)
+        for _ in range(5):
+            try:
+                received.append(srv.recv(1024).decode("utf-8"))
+            except TimeoutError:
+                break
+
+    try:
+        asyncio.run(run())
+    finally:
+        srv.close()
+
+    assert "READY=1" in received
+    assert "WATCHDOG=1" in received
+    assert "STOPPING=1" in received

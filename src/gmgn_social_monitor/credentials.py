@@ -53,9 +53,64 @@ HUFU_REPLAYED = -109933
 HUFU_USE_NONCE = -109934
 HUFU_IAT_WINDOW = -109935
 HUFU_BINDING_REQUIRED = -109936
+HUFU_TRANSIENT_CODES = frozenset({
+    HUFU_INVALID_PROOF,
+    HUFU_REPLAYED,
+    HUFU_USE_NONCE,
+    HUFU_IAT_WINDOW,
+    HUFU_BINDING_REQUIRED,
+})
 TG_TOKEN_EXPIRED = -101302
 TG_OTP_LOCKED = -109907
 MFA_RETRY_CODES = frozenset({-102000, -109903, -101021, -20202, -109917})
+PERMANENT_REFRESH_ERRORS = frozenset({
+    "refresh_token_expired",
+    "refresh_http_401",
+    "refresh_http_403",
+    "upgrade_http_401",
+    "upgrade_http_403",
+    "credential_invalid_dpop_key",
+    "credential_missing_field",
+    "credential_invalid_field",
+})
+
+
+def session_impersonate():
+    return os.environ.get("GMGN_IMPERSONATE", "").strip() or SESSION_IMPERSONATE
+
+
+def default_client_id():
+    return os.environ.get("GMGN_CLIENT_ID", "").strip() or DEFAULT_CLIENT_ID
+
+
+def is_permanent_refresh_error(reason):
+    return isinstance(reason, str) and reason in PERMANENT_REFRESH_ERRORS
+
+
+def is_upstream_refresh_code(reason):
+    if not isinstance(reason, str):
+        return False
+    for prefix in ("refresh_code_", "upgrade_code_"):
+        if reason.startswith(prefix):
+            try:
+                code = int(reason.removeprefix(prefix))
+            except ValueError:
+                return False
+            return code not in HUFU_TRANSIENT_CODES
+    return False
+
+
+def refresh_token_expired(credentials, now=None):
+    """Return True when a real-epoch refresh_token JWT is already expired."""
+    current = time.time() if now is None else now
+    try:
+        rt_exp = expiry(credentials.refresh_token)
+    except RequestError:
+        return False
+    # Ignore small synthetic timestamps used by offline fixtures.
+    if rt_exp < 1_000_000_000:
+        return False
+    return rt_exp <= current
 
 
 class RequestError(Exception):
@@ -470,8 +525,8 @@ def _refresh_legacy(session, credentials):
     return updated
 
 
-def _refresh_dpop(session, credentials):
-    client_id = credentials.client_id or DEFAULT_CLIENT_ID
+def _refresh_dpop(session, credentials, *, on_upgrade=None):
+    client_id = credentials.client_id or default_client_id()
     current_rt = credentials.refresh_token
     try:
         data = hufu_token_request(
@@ -505,6 +560,8 @@ def _refresh_dpop(session, credentials):
         )
         current_rt = token_value(upgraded.get("refresh_token"))
         expiry(current_rt)
+        if on_upgrade is not None:
+            on_upgrade(replace(credentials, refresh_token=current_rt, client_id=client_id))
         data = hufu_token_request(
             session,
             device_id=credentials.device_id,
@@ -534,9 +591,9 @@ def _refresh_dpop(session, credentials):
     return updated
 
 
-def refresh(session, credentials):
+def refresh(session, credentials, *, on_upgrade=None):
     if credentials.dpop_jwk is not None:
-        return _refresh_dpop(session, credentials)
+        return _refresh_dpop(session, credentials, on_upgrade=on_upgrade)
     return _refresh_legacy(session, credentials)
 
 
@@ -620,7 +677,7 @@ def parse_tglogin_url(text):
 def _default_session():
     from curl_cffi import requests
 
-    return requests.Session(impersonate=SESSION_IMPERSONATE, trust_env=False)
+    return requests.Session(impersonate=session_impersonate(), trust_env=False)
 
 
 def read_code(prompt):
@@ -696,7 +753,8 @@ def _mfa_step_payload(step_data, prompt_input, *, retry=False):
     raise SystemExit(f"登录需要额外的安全验证（{labels}），当前 CLI 暂不支持。")
 
 
-def login_with_telegram(session, login_url, *, prompt_input=read_code, client_id=DEFAULT_CLIENT_ID):
+def login_with_telegram(session, login_url, *, prompt_input=read_code, client_id=None):
+    client_id = client_id or default_client_id()
     user_id, code = parse_tglogin_url(login_url)
     device_id = str(uuid4())
     fp_did = secrets.token_hex(16)
@@ -922,7 +980,7 @@ def _refresh_command(store):
         with store.lock():
             current = store.current()
             with _default_session() as session:
-                updated = refresh(session, current)
+                updated = refresh(session, current, on_upgrade=store.save)
             store.save(updated)
     except RequestError as exc:
         raise SystemExit(f"续期失败：{exc}") from None

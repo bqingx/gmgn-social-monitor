@@ -149,7 +149,7 @@ curl -fsS http://127.0.0.1:3785/api/health
 | `GET /events` | SSE 实时流，每条事件的 `id` 为单调递增 `seq`；每 15 秒发送注释心跳，支持标准 `Last-Event-ID` 断线续传。 |
 | `GET /ws` | WebSocket 实时流，每条文本帧为单个 JSON 事件，带协议级心跳。 |
 | `GET /api/recent` | 近期事件查询，返回 `{"events":[...],"oldest_seq":...,"latest_seq":...}`；默认 `limit=50`（上限 `500`），按 `seq` 升序。 |
-| `GET /api/health` | 健康与观测状态：包含 `status`（`ok` / `degraded` / `awaiting_credentials`）、`credentials_error`、`auth_mode`、连接/续期统计、缓冲边界、最近事件时间、翻译命中/丢弃计数以及令牌剩余有效期。 |
+| `GET /api/health` | 健康与观测状态：包含 `status`（`ok` / `degraded` / `reauth_required` / `awaiting_credentials`）、`credentials_error`、`reauth_required`、`auth_mode`、连接/续期统计、各频道计数（`channel_counts`）、缓冲边界、`replay_gaps`、`dropped_events`、最近事件/续期/错误时间、翻译命中/丢弃计数、内存占用（`rss_mib`）、上游线程活性（`upstream_alive_age_sec`）以及令牌剩余有效期与临期预警（`refresh_token_expiring_soon`）。 |
 
 ### 查询过滤与断线回放
 
@@ -160,7 +160,7 @@ curl -fsS http://127.0.0.1:3785/api/health
 - `channels`：逗号分隔的上游频道名。
 - `platforms`：逗号分隔的平台编号或别名（如 `twitter,binance_square,ig`）。
 - `complete=1`：仅保留上游标记为完整版的推送（`complete: true`），过滤前置快速预览帧。
-- `after_seq`：游标回放起点。内存环形缓冲保留最近 **2,000** 条事件（重启清空）：
+- `after_seq`：游标回放起点。内存环形缓冲保留最近 **2,000** 条事件（可选通过 `GMGN_STATE_FILE` 在优雅退出时原子落盘，重启自动恢复）：
   - 省略时从当前时刻开始接收实时推送；
   - `after_seq=0` 回放当前缓冲内全部事件；
   - `after_seq=<last_seq>` 先回放后续事件再无缝切入实时流；
@@ -305,12 +305,17 @@ with connect(f"ws://127.0.0.1:3785/ws?{query}", proxy=None) as ws:
 | `GMGN_PUBLIC_CHANNELS` | 空 | 额外订阅的公共频道，逗号分隔（如 `twitter_monitor_translation`）。 |
 | `GMGN_TRANSLATION_LANG` | `zh-CN` | 订阅 `twitter_monitor_translation` 时的目标语言代码。 |
 | `GMGN_TRANSLATION_SCOPE` | `matched` | 翻译流关联范围：`matched`（仅保留并丰富总线已收事件的译文）、`personal`（仅限个人频道事件的译文）、`all`（关联已知事件并放行全部全站译文）。 |
+| `GMGN_STATE_FILE` | 空 | 可选的回放缓冲快照路径；配置后在优雅退出时以 `0600` 原子保存最近 2,000 条压缩记录与 `seq`，启动时自动恢复以支持跨重启无缝续传。 |
+| `GMGN_MAX_SUBSCRIBERS` | `64` | 允许同时在线的 SSE / WebSocket 订阅者上限，超限时返回 HTTP `503`。 |
+| `GMGN_SUMMARY_INTERVAL` | `300` | 周期性结构化健康摘要日志的输出间隔（秒）；设为 `0` 关闭。 |
+| `GMGN_IMPERSONATE` | `safari17_0` | 上游 TLS 指纹模拟配置覆盖项。 |
+| `GMGN_CLIENT_ID` | 内置默认值 | 上游 `client_id` 覆盖项（未在凭据文件中指定时生效）。 |
 
 ### 凭据存储、续期与零断档切换
 
 - **凭据文件**：必须为 `0600` 权限的 JSON，保存 `access_token`、`refresh_token`、`device_id`、`fp_did`，以及 DPoP 所需的 `client_id` 和服务端自持的 ECDSA P-256 私钥（`dpop_jwk`）。
-- **自动续期与锁互斥**：总线在令牌到期前 300 秒自动在后台发起续期（遇时钟偏移自动校准）并原子写回凭据文件。运行期间独占 `<文件>.lock`，防止共享同一凭据文件的多个监听进程并发轮换令牌。
-- **双连接重叠热切换**：续期成功或在总线运行期间重新执行 `gmgn-credentials`（新凭据会暂存为 `<文件>.incoming` 并由持锁进程接管）时，总线会先用新凭据并行建立新连接并确认全部订阅 ACK，再平稳排空并关闭旧连接，避免推送空窗。若 `/api/health` 出现非空的 `credentials_error`，重新执行一次 `gmgn-credentials` 即可自动恢复。
+- **自动续期、失效熔断与锁互斥**：总线在令牌到期前 300 秒自动在后台发起续期（遇时钟偏移自动校准、收到 401 鉴权失败时自动触发受限频提前续期）并原子写回凭据文件。遇到 `refresh_token` 过期或永久失效错误时，总线自动熔断并停止轮询 OAuth 接口，健康状态切换为 `reauth_required`，静默等待新的凭据导入。运行期间独占 `<文件>.lock`，防止共享同一凭据文件的多个监听进程并发轮换令牌。
+- **双连接重叠热切换与看门狗**：续期成功或在总线运行期间重新执行 `gmgn-credentials`（新凭据会暂存为 `<文件>.incoming` 并由持锁进程接管）时，总线会先用新凭据并行建立新连接并确认全部订阅 ACK，再平稳排空并关闭旧连接，避免推送空窗。重连退避带随机抖动并在连接稳定存活后归零；配合 `systemd` 的 `Type=notify` 与 `WatchdogSec`，在事件循环或上游线程卡死时可自动触发服务重启。
 
 ---
 

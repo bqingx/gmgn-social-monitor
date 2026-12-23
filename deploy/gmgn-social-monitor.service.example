@@ -2,21 +2,27 @@
 Description=GMGN Social Realtime Event Bus
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
-Type=simple
+Type=notify
+WatchdogSec=90s
 User=gmgn
 Group=gmgn
 WorkingDirectory=/opt/gmgn-social-monitor
 Environment=GMGN_CREDENTIALS_FILE=/var/lib/gmgn-social-monitor/gmgn-credentials.json
+Environment=GMGN_STATE_FILE=/var/lib/gmgn-social-monitor/bus-state.json
 Environment=GMGN_BUS_PORT=3785
 # Optional extra public channels (comma-separated):
 # twitter_monitor_basic,twitter_monitor_token,twitter_monitor_express,twitter_monitor_translation
 # Environment=GMGN_PUBLIC_CHANNELS=twitter_monitor_translation
 # Environment=GMGN_TRANSLATION_LANG=zh-CN
 ExecStart=/opt/gmgn-social-monitor/.venv/bin/gmgn-bus
-Restart=on-failure
+Restart=always
 RestartSec=5
+MemoryHigh=256M
+MemoryMax=384M
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
