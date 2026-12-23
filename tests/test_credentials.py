@@ -4,7 +4,12 @@ from dataclasses import replace
 import hashlib
 import io
 import json
+import os
+import pty
+import select
 import stat
+import subprocess
+import sys
 import threading
 import time
 from urllib.parse import parse_qs
@@ -513,3 +518,72 @@ def test_login_with_telegram_supports_email_mfa_flow():
         "email_code": "888999",
         "email_code_id": "cid-7",
     }
+
+
+def _run_in_pty(code, text_to_send):
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdin=slave, stdout=slave, stderr=slave, close_fds=True,
+    )
+    os.close(slave)
+    output = bytearray()
+    try:
+        # Wait briefly for prompt before writing so tcflush in read_code does not discard input.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and b":" not in output and "：".encode("utf-8") not in output:
+            ready, _, _ = select.select([master], [], [], 0.1)
+            if ready:
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                output += chunk
+        os.write(master, (text_to_send + "\n").encode("utf-8"))
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.1)
+            if ready:
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                output += chunk
+            elif proc.poll() is not None:
+                break
+        proc.wait(timeout=5)
+    finally:
+        os.close(master)
+    assert proc.returncode == 0
+    return output.decode("utf-8", "replace")
+
+
+def test_pty_echo_enabled_for_link_and_code_but_disabled_for_json_import():
+    link = "https://gmgn.ai/tglogin?user_id=u1&code=c1"
+    out_link = _run_in_pty(
+        "import gmgn_social_monitor.credentials as c; "
+        "val = c.read_paste('LINK:', echo=True).strip(); "
+        "assert val == 'https://gmgn.ai/tglogin?user_id=u1&code=c1'",
+        link,
+    )
+    assert link in out_link
+
+    out_code = _run_in_pty(
+        "import gmgn_social_monitor.credentials as c; "
+        "val = c.read_code('OTP:').strip(); "
+        "assert val == '123456'",
+        "123456",
+    )
+    assert "123456" in out_code
+
+    secret_json = '{"access_token":"secret-tok"}'
+    out_json = _run_in_pty(
+        "import gmgn_social_monitor.credentials as c; "
+        "val = c.read_paste('JSON:', echo=False).strip(); "
+        "assert val == '{\"access_token\":\"secret-tok\"}'",
+        secret_json,
+    )
+    assert "secret-tok" not in out_json

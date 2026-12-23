@@ -16,7 +16,6 @@ import base64
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 import fcntl
-import getpass
 import hashlib
 import json
 import os
@@ -570,9 +569,12 @@ def _paste_complete(data):
     return any(stop in data for stop in b"\r\n\x04")
 
 
-def read_paste(prompt):
+def read_paste(prompt, *, echo=False):
     if not sys.stdin.isatty():
         return sys.stdin.read()
+    if echo:
+        print(prompt, end="", file=sys.stderr, flush=True)
+        return sys.stdin.readline()
     import termios
 
     # Read without echo and outside canonical mode, which would cut a paste at 4095 bytes.
@@ -625,7 +627,8 @@ def read_code(prompt):
 
     with suppress(OSError):
         termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
-    return getpass.getpass(prompt, stream=sys.stderr)
+    print(prompt, end="", file=sys.stderr, flush=True)
+    return sys.stdin.readline()
 
 
 def _normalize_code(text):
@@ -655,9 +658,9 @@ def _mfa_step_payload(step_data, prompt_input, *, retry=False):
         types = [item.get("verify_type") for item in items if isinstance(item, dict)]
         if "google" in types:
             prompt = (
-                "2FA 验证码错误，请重新输入 6 位验证码后回车（不回显）："
+                "2FA 验证码错误，请重新输入 6 位验证码后回车："
                 if retry
-                else "账号开启了 Google 2FA，请输入 6 位验证码后回车（不回显）："
+                else "账号开启了 Google 2FA，请输入 6 位验证码后回车："
             )
             otp = _prompt_otp(prompt_input, prompt)
             return {"session_id": session_id, "verify_type": "google", "code": otp}
@@ -666,17 +669,17 @@ def _mfa_step_payload(step_data, prompt_input, *, retry=False):
         raise SystemExit(f"账号要求不支持的二次验证方式（{', '.join(t for t in types if t)}）。")
     if "verify_otp" in require or "otp_code" in require:
         prompt = (
-            "2FA 验证码错误，请重新输入 6 位验证码后回车（不回显）："
+            "2FA 验证码错误，请重新输入 6 位验证码后回车："
             if retry
-            else "请输入 6 位 Google Authenticator 验证码后回车（不回显）："
+            else "请输入 6 位 Google Authenticator 验证码后回车："
         )
         otp = _prompt_otp(prompt_input, prompt)
         return {"session_id": session_id, "otp_code": otp}
     if "email_code" in require or "verify_email" in require:
         prompt = (
-            "邮箱验证码错误，请重新输入后回车（不回显）："
+            "邮箱验证码错误，请重新输入后回车："
             if retry
-            else "请输入邮箱验证码后回车（不回显）："
+            else "请输入邮箱验证码后回车："
         )
         email_code = _normalize_code(prompt_input(prompt))
         if not email_code:
@@ -950,7 +953,7 @@ def main(argv=None):
         if access_expired:
             print("access_token 已过期，使用时会先用 refresh_token 续期。", file=sys.stderr)
         return _save_or_stage(store, credentials)
-    raw = read_paste("粘贴从 GMGN Telegram 机器人登录按钮右键复制的链接后回车（不要直接点开，不回显）：")
+    raw = read_paste("粘贴从 GMGN Telegram 机器人登录按钮右键复制的链接后回车（不要直接点开）：", echo=True)
     cleaned = _clean_paste(raw)
     if cleaned.startswith("{"):
         credentials, access_expired = pasted_credentials(cleaned)
